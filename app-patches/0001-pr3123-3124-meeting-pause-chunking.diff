@@ -1,0 +1,680 @@
+diff --git a/src/helpers/ipcHandlers.js b/src/helpers/ipcHandlers.js
+index c3a3ad0b7a..e1373f0795 100644
+--- a/src/helpers/ipcHandlers.js
++++ b/src/helpers/ipcHandlers.js
+@@ -193,6 +193,13 @@ const {
+ } = require("./meetingMicGate");
+ const { deriveDetectorPreferences } = require("./meetingDetectionPreferencePolicy");
+ const { resolveDiarizationInput } = require("./meetingDiarizationInput");
++const { createLocalChunkClock } = require("./meetingLocalChunkClock");
++const {
++  LOCAL_CHUNK_LIMITS,
++  bytesToMs,
++  findLocalChunkCut,
++  toLocalMeetingSegments,
++} = require("./meetingLocalChunking");
+ const { applySmartSpacing } = require("./smartSpacing");
+ const { applyAutoLearnSetting } = require("./autoLearnSetting");
+ const {
+@@ -8353,10 +8360,11 @@ class IPCHandlers {
+     const DUPLICATE_TRANSCRIPT_WINDOW_MS = 6000;
+     const DUPLICATE_TRANSCRIPT_MERGE_LIMIT = 3;
+     const STREAMING_RISKY_MIC_SEGMENT_HOLDBACK_MS = 3000;
+-    const LOCAL_MEETING_CHUNK_INTERVAL_MS = 5000;
+-    // Must outlast one local transcription cycle so a straddling remote
+-    // utterance's next-cycle system transcript can confirm buffered echo.
+-    const LOCAL_RISKY_MIC_SEGMENT_HOLDBACK_MS = LOCAL_MEETING_CHUNK_INTERVAL_MS + 1000;
++    // How often local buffers are checked for a pause to cut at.
++    const LOCAL_MEETING_CUT_CHECK_MS = 250;
++    // Must outlast the longest system chunk plus its decode, so a straddling
++    // remote utterance's system transcript can still confirm buffered echo.
++    const LOCAL_RISKY_MIC_SEGMENT_HOLDBACK_MS = LOCAL_CHUNK_LIMITS.system.maxMs + 2000;
+     const RACING_MIC_RETRACT_WINDOW_MS = 4000;
+ 
+     const buildNearbyTranscriptCandidates = (
+@@ -9349,6 +9357,7 @@ class IPCHandlers {
+ 
+     let meetingLocalMode = false;
+     let meetingLocalBuffers = { mic: [], system: [] };
++    const meetingLocalChunkClock = createLocalChunkClock();
+     let meetingLocalTimer = null;
+     let meetingLocalWin = null;
+     let meetingLocalTranscript = "";
+@@ -9436,6 +9445,7 @@ class IPCHandlers {
+         // Local STT timestamps each batch with wall time, not a sample cursor.
+         // Large synthetic gaps would dilute speech and inflate the next batch.
+         if (synthetic) return;
++        meetingLocalChunkClock.mark(source, capturedAt);
+         meetingLocalBuffers[source].push(buffer);
+         return;
+       }
+@@ -9747,13 +9757,28 @@ class IPCHandlers {
+       return started;
+     };
+ 
+-    const transcribeLocalMeetingChunk = async (source) => {
++    // Transcribes the next chunk of a source's buffer: up to a pause past the
++    // minimum length, or the quietest point before the limit. The rest stays
++    // buffered for the next pass; `final` takes it regardless of length.
++    const transcribeLocalMeetingChunk = async (source, { final = false } = {}) => {
+       const chunks = meetingLocalBuffers[source];
+       if (!chunks.length) return;
+       const lease = this._activeLocalMeetingLease;
+ 
+-      const pcm24k = Buffer.concat(chunks);
+-      meetingLocalBuffers[source] = [];
++      const buffered = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
++      const cut = findLocalChunkCut(buffered, { source, final });
++      if (cut == null) {
++        // A final pass leaves nothing behind, not even a stray odd byte.
++        meetingLocalBuffers[source] = final ? [] : [buffered];
++        return;
++      }
++      const pcm24k = buffered.subarray(0, cut);
++      const rest = buffered.subarray(cut);
++      meetingLocalBuffers[source] = rest.length ? [rest] : [];
++      const chunkStartedAt = meetingLocalChunkClock.take(source, pcm24k.length);
++      const chunkDurationMs = bytesToMs(pcm24k.length);
++      // The rest continues where this chunk's audio ends.
++      if (rest.length) meetingLocalChunkClock.mark(source, chunkStartedAt + chunkDurationMs);
+ 
+       const pcm16k = downsample24kTo16k(pcm24k);
+ 
+@@ -9765,7 +9790,7 @@ class IPCHandlers {
+         peak,
+         sampleCount,
+         isSystemSpeaking: () =>
+-          meetingEchoLeakDetector.isSystemSpeaking(Date.now() - LOCAL_MEETING_CHUNK_INTERVAL_MS),
++          meetingEchoLeakDetector.isSystemSpeaking(Date.now() - chunkDurationMs),
+       });
+       if (verdict.action === "skip") {
+         debugLogger.debug(
+@@ -9798,6 +9823,8 @@ class IPCHandlers {
+           // re-decodes, and meeting chunks already have RMS-gate, VAD, and
+           // holdback/dedup hallucination protection.
+           skipDecoderThresholds: true,
++          // Each whisper segment becomes its own row with its own capture time.
++          segments: true,
+           ...this._resolveWhisperVadOptions("meeting"),
+         });
+       };
+@@ -9814,22 +9841,23 @@ class IPCHandlers {
+         assertMeetingAllowed();
+ 
+         if (result?.success && result.text?.trim()) {
+-          const text = result.text.trim();
+-          if (isWrongScriptFragment(text, fragmentFilterLanguages(meetingConnectionOptions))) {
++          const chunkText = result.text.trim();
++          if (isWrongScriptFragment(chunkText, fragmentFilterLanguages(meetingConnectionOptions))) {
+             debugLogger.debug("Dropping wrong-script local meeting fragment", { source });
+             return;
+           }
+-          const segTimestamp = Date.now();
+           let micSuppression = null;
+           if (source === "mic") {
+-            const chunkDurationMs = (pcm24k.length / 2 / 24000) * 1000;
++            // The echo check keeps its decode-time window: the detector's
++            // history is bounded, and this is the window it has always seen.
++            const decodedAt = Date.now();
+             micSuppression = shouldSuppressMicTranscriptSegment(
+-              segTimestamp - chunkDurationMs,
+-              segTimestamp
++              decodedAt - chunkDurationMs,
++              decodedAt
+             );
+             debugLogger.debug("Local meeting transcription candidate", {
+               source,
+-              text: text.slice(0, 80),
++              text: chunkText.slice(0, 80),
+               suppress: micSuppression.suppress,
+               reason: micSuppression.reason,
+               hasBleedEvidence: micSuppression.hasBleedEvidence,
+@@ -9842,51 +9870,17 @@ class IPCHandlers {
+                 reason: micSuppression.reason,
+                 averageCorrelation: micSuppression.averageCorrelation?.toFixed(3),
+                 averageResidual: micSuppression.averageResidual?.toFixed(3),
+-                text: text.slice(0, 80),
+-              });
+-              return;
+-            }
+-
+-            if (shouldSkipDuplicateMicSegment(text, segTimestamp, micSuppression)) {
+-              debugLogger.debug("Skipping duplicate local mic segment that matches system audio", {
+-                text: text.slice(0, 80),
+-                averageCorrelation: micSuppression.averageCorrelation?.toFixed(3),
+-                averageResidual: micSuppression.averageResidual?.toFixed(3),
++                text: chunkText.slice(0, 80),
+               });
+               return;
+             }
+           } else {
+             debugLogger.debug("Local meeting transcription candidate", {
+               source,
+-              text: text.slice(0, 80),
++              text: chunkText.slice(0, 80),
+             });
+           }
+ 
+-          if (source === "system") {
+-            const pending = removePendingMicFinalsFor(text, segTimestamp);
+-            if (pending.length > 0) {
+-              debugLogger.debug(
+-                "Dropping buffered local mic segments after system transcript arrived",
+-                {
+-                  count: pending.length,
+-                  text: text.slice(0, 80),
+-                }
+-              );
+-            }
+-
+-            const retracted = removeRacingMicEntriesFor(text, segTimestamp);
+-            for (const stale of retracted) {
+-              if (meetingLocalWin && !meetingLocalWin.isDestroyed()) {
+-                meetingLocalWin.webContents.send("meeting-transcription-segment", {
+-                  text: stale.text,
+-                  source: "mic",
+-                  type: "retract",
+-                  timestamp: stale.timestamp,
+-                });
+-              }
+-            }
+-          }
+-
+           const sendLocalSegment = (channel, payload) => {
+             if (channel !== "meeting-transcription-segment") {
+               return;
+@@ -9897,41 +9891,87 @@ class IPCHandlers {
+             }
+           };
+ 
+-          if (source === "mic" && hasRiskyMicDuplicateProfile(micSuppression)) {
+-            debugLogger.debug("Buffering risky local mic segment before renderer commit", {
+-              text: text.slice(0, 80),
+-              holdbackMs: LOCAL_RISKY_MIC_SEGMENT_HOLDBACK_MS,
+-              reason: micSuppression?.reason,
+-              hasBleedEvidence: micSuppression?.hasBleedEvidence,
+-            });
+-            queuePendingMicFinal({
++          // Each segment starts when its audio was captured, as on the streaming
++          // path (speech start), so diarization and live speaker windows line up
++          // with what was said rather than with when the decode finished.
++          for (const {
++            text,
++            timestamp: segTimestamp,
++            timestampIsSpeechStart,
++          } of toLocalMeetingSegments(result, chunkStartedAt, chunkDurationMs)) {
++            if (
++              source === "mic" &&
++              shouldSkipDuplicateMicSegment(text, segTimestamp, micSuppression)
++            ) {
++              debugLogger.debug("Skipping duplicate local mic segment that matches system audio", {
++                text: text.slice(0, 80),
++                averageCorrelation: micSuppression.averageCorrelation?.toFixed(3),
++                averageResidual: micSuppression.averageResidual?.toFixed(3),
++              });
++              continue;
++            }
++
++            if (source === "system") {
++              const pending = removePendingMicFinalsFor(text, segTimestamp);
++              if (pending.length > 0) {
++                debugLogger.debug(
++                  "Dropping buffered local mic segments after system transcript arrived",
++                  {
++                    count: pending.length,
++                    text: text.slice(0, 80),
++                  }
++                );
++              }
++
++              const retracted = removeRacingMicEntriesFor(text, segTimestamp);
++              for (const stale of retracted) {
++                if (meetingLocalWin && !meetingLocalWin.isDestroyed()) {
++                  meetingLocalWin.webContents.send("meeting-transcription-segment", {
++                    text: stale.text,
++                    source: "mic",
++                    type: "retract",
++                    timestamp: stale.timestamp,
++                  });
++                }
++              }
++            }
++
++            if (source === "mic" && hasRiskyMicDuplicateProfile(micSuppression)) {
++              debugLogger.debug("Buffering risky local mic segment before renderer commit", {
++                text: text.slice(0, 80),
++                holdbackMs: LOCAL_RISKY_MIC_SEGMENT_HOLDBACK_MS,
++                reason: micSuppression?.reason,
++                hasBleedEvidence: micSuppression?.hasBleedEvidence,
++              });
++              queuePendingMicFinal({
++                text,
++                timestamp: segTimestamp,
++                micSuppression,
++                holdbackMs: LOCAL_RISKY_MIC_SEGMENT_HOLDBACK_MS,
++                emit: () =>
++                  sendMeetingFinalSegment({
++                    text,
++                    source,
++                    timestamp: segTimestamp,
++                    timestampIsSpeechStart,
++                    micSuppression,
++                    send: sendLocalSegment,
++                    includeInLocalTranscript: true,
++                  }),
++              });
++              continue;
++            }
++
++            sendMeetingFinalSegment({
+               text,
++              source,
+               timestamp: segTimestamp,
++              timestampIsSpeechStart,
+               micSuppression,
+-              holdbackMs: LOCAL_RISKY_MIC_SEGMENT_HOLDBACK_MS,
+-              emit: () =>
+-                sendMeetingFinalSegment({
+-                  text,
+-                  source,
+-                  timestamp: segTimestamp,
+-                  timestampIsSpeechStart: false,
+-                  micSuppression,
+-                  send: sendLocalSegment,
+-                  includeInLocalTranscript: true,
+-                }),
++              send: sendLocalSegment,
++              includeInLocalTranscript: true,
+             });
+-            return;
+           }
+-
+-          sendMeetingFinalSegment({
+-            text,
+-            source,
+-            timestamp: segTimestamp,
+-            timestampIsSpeechStart: false,
+-            micSuppression,
+-            send: sendLocalSegment,
+-            includeInLocalTranscript: true,
+-          });
+         }
+       } catch (error) {
+         debugLogger.error("Local meeting transcription chunk failed", {
+@@ -9950,14 +9990,21 @@ class IPCHandlers {
+       }
+     };
+ 
+-    const transcribeAllLocalBuffers = () => {
++    // `final` drains both buffers, in chunks no longer than their limit.
++    const transcribeAllLocalBuffers = ({ final = false } = {}) => {
+       if (this._audioFeaturePolicy.activeFailure("meeting")) return Promise.resolve();
+       if (meetingLocalTranscribePromise) return meetingLocalTranscribePromise;
+       meetingLocalTranscribePromise = (async () => {
+         try {
+-          await transcribeLocalMeetingChunk("system");
+-          if (!this._audioFeaturePolicy.activeFailure("meeting"))
+-            await transcribeLocalMeetingChunk("mic");
++          do {
++            await transcribeLocalMeetingChunk("system", { final });
++            if (this._audioFeaturePolicy.activeFailure("meeting")) break;
++            await transcribeLocalMeetingChunk("mic", { final });
++            if (this._audioFeaturePolicy.activeFailure("meeting")) break;
++          } while (
++            final &&
++            (meetingLocalBuffers.system.length > 0 || meetingLocalBuffers.mic.length > 0)
++          );
+         } finally {
+           meetingLocalTranscribePromise = null;
+         }
+@@ -10008,6 +10055,7 @@ class IPCHandlers {
+       this._activeMeetingNoteId = null;
+       meetingLocalMode = false;
+       meetingLocalBuffers = { mic: [], system: [] };
++      meetingLocalChunkClock.reset();
+       if (meetingDiarizationStream) {
+         meetingDiarizationStream.end();
+         meetingDiarizationStream = null;
+@@ -10710,6 +10758,7 @@ class IPCHandlers {
+           meetingLocalLanguage = options.language || null;
+           meetingLocalWin = BrowserWindow.fromWebContents(event.sender);
+           meetingLocalBuffers = { mic: [], system: [] };
++          meetingLocalChunkClock.reset();
+           meetingLocalTranscript = "";
+ 
+           await startLiveSpeakerIdentification(meetingLocalWin, systemAudioMode);
+@@ -10717,7 +10766,7 @@ class IPCHandlers {
+ 
+           meetingLocalTimer = setInterval(() => {
+             transcribeAllLocalBuffers();
+-          }, LOCAL_MEETING_CHUNK_INTERVAL_MS);
++          }, LOCAL_MEETING_CUT_CHECK_MS);
+ 
+           ({ systemAudioMode, systemAudioStrategy } = await startMeetingSystemAudio(
+             event,
+@@ -11108,7 +11157,7 @@ class IPCHandlers {
+           try {
+             await settleLocalMeetingTranscription();
+             if (!this._audioFeaturePolicy.activeFailure("meeting"))
+-              await transcribeAllLocalBuffers();
++              await transcribeAllLocalBuffers({ final: true });
+           } catch (err) {
+             debugLogger.error("Local meeting final transcription failed", { error: err.message });
+           }
+diff --git a/src/helpers/meetingLocalChunkClock.js b/src/helpers/meetingLocalChunkClock.js
+new file mode 100644
+index 0000000000..6dacf9e74e
+--- /dev/null
++++ b/src/helpers/meetingLocalChunkClock.js
+@@ -0,0 +1,34 @@
++// Local Note Recording batches each source's audio into fixed-interval chunks
++// and transcribes them afterwards. A chunk's text belongs to when that audio
++// was captured, not to when its decode finished: diarization maps each segment
++// to the speaker who talks most between its timestamp and the next one, and
++// live speaker identification matches it against capture-time windows. So each
++// source remembers when the first buffer of its pending chunk was captured.
++const PCM16_BYTES_PER_SAMPLE = 2;
++
++const createLocalChunkClock = ({ now = Date.now, sampleRate = 24000 } = {}) => {
++  let startedAt = { mic: null, system: null };
++
++  return {
++    // Call for every buffer added to a source's pending chunk. Only the first
++    // one after a take() sets the start; buffers without a capture time fall
++    // back to their arrival, like the echo detector's own timeline.
++    mark(source, capturedAt = null) {
++      if (startedAt[source] != null) return;
++      startedAt[source] = Number.isFinite(capturedAt) ? capturedAt : now();
++    },
++    // Ends the pending chunk and returns its capture start in epoch ms. A chunk
++    // that was never marked is assumed to have just ended.
++    take(source, pcmBytes = 0) {
++      const marked = startedAt[source];
++      startedAt[source] = null;
++      if (marked != null) return marked;
++      return now() - (pcmBytes / PCM16_BYTES_PER_SAMPLE / sampleRate) * 1000;
++    },
++    reset() {
++      startedAt = { mic: null, system: null };
++    },
++  };
++};
++
++module.exports = { createLocalChunkClock };
+diff --git a/src/helpers/meetingLocalChunking.js b/src/helpers/meetingLocalChunking.js
+new file mode 100644
+index 0000000000..0d1ed37065
+--- /dev/null
++++ b/src/helpers/meetingLocalChunking.js
+@@ -0,0 +1,137 @@
++// Local Note Recording cuts each source's audio into chunks for the local
++// model. A cut at a fixed interval lands mid-word, and the chunk is also the
++// unit diarization assigns a speaker to. So a chunk ends at a pause once it is
++// long enough, and only a stretch without one is cut at the limit, at its
++// quietest point. Every model gets the same cuts; whisper.cpp additionally
++// reports segments inside a chunk, which become rows of their own.
++const SAMPLE_RATE = 24000;
++const BYTES_PER_SAMPLE = 2; // PCM16 mono
++const FRAME_MS = 20;
++const FRAME_BYTES = (SAMPLE_RATE / 1000) * FRAME_MS * BYTES_PER_SAMPLE;
++// Long enough that a stop-consonant closure inside a word doesn't pass for a pause.
++const PAUSE_MS = 400;
++const PAUSE_FRAMES = PAUSE_MS / FRAME_MS;
++// Without a pause, the cut moves to the quietest stretch this far before the limit.
++const FALLBACK_SEARCH_MS = 3000;
++// Quiet is relative to the chunk's own audio, so a noisy room or music under
++// the speech still has pauses. The floor keeps digital silence from setting a
++// threshold of zero; the cap keeps a chunk of continuous speech, whose quietest
++// frames are still speech, from passing for silence.
++const MIN_QUIET_RMS = 0.003;
++const NOISE_FLOOR_FACTOR = 3;
++const SPEECH_LEVEL_FACTOR = 0.3;
++
++const LOCAL_CHUNK_LIMITS = {
++  // The mic echo check sees the mic history of the last 12 s only.
++  mic: { minMs: 5000, maxMs: 12000 },
++  system: { minMs: 5000, maxMs: 20000 },
++};
++const LOCAL_CHUNK_MAX_MS = Math.max(...Object.values(LOCAL_CHUNK_LIMITS).map((l) => l.maxMs));
++
++const msToBytes = (ms) => Math.round((ms / 1000) * SAMPLE_RATE) * BYTES_PER_SAMPLE;
++const bytesToMs = (bytes) => (bytes / BYTES_PER_SAMPLE / SAMPLE_RATE) * 1000;
++
++function frameRms(pcm, frameCount) {
++  const rms = new Float64Array(frameCount);
++  for (let f = 0; f < frameCount; f++) {
++    let sum = 0;
++    const start = f * FRAME_BYTES;
++    for (let i = start; i < start + FRAME_BYTES; i += BYTES_PER_SAMPLE) {
++      const value = pcm.readInt16LE(i) / 32768;
++      sum += value * value;
++    }
++    rms[f] = Math.sqrt(sum / (FRAME_BYTES / BYTES_PER_SAMPLE));
++  }
++  return rms;
++}
++
++function percentile(values, p) {
++  const sorted = Array.from(values).sort((a, b) => a - b);
++  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
++}
++
++// Returns how many bytes of `pcm` (24 kHz PCM16) form the next chunk, or null
++// to keep collecting. `final` flushes what is left, still within the limit.
++function findLocalChunkCut(pcm, { source = "system", final = false } = {}) {
++  const limits = LOCAL_CHUNK_LIMITS[source] || LOCAL_CHUNK_LIMITS.system;
++  const length = pcm.length - (pcm.length % BYTES_PER_SAMPLE);
++  const maxBytes = msToBytes(limits.maxMs);
++  if (length === 0) return null;
++  if (final && length <= maxBytes) return length;
++  if (length < msToBytes(limits.minMs)) return null;
++
++  const frameCount = Math.floor(Math.min(length, maxBytes) / FRAME_BYTES);
++  const rms = frameRms(pcm, frameCount);
++  const quiet = Math.max(
++    MIN_QUIET_RMS,
++    Math.min(percentile(rms, 0.1) * NOISE_FLOOR_FACTOR, percentile(rms, 0.9) * SPEECH_LEVEL_FACTOR)
++  );
++
++  // The first pause that ends past the minimum, cut in its middle. A pause
++  // still running at the end of what has arrived counts as ended there.
++  const minFrame = Math.floor(msToBytes(limits.minMs) / FRAME_BYTES);
++  let runStart = -1;
++  for (let f = 0; f < frameCount; f++) {
++    if (rms[f] >= quiet) {
++      runStart = -1;
++      continue;
++    }
++    if (runStart < 0) runStart = f;
++    const runLength = f - runStart + 1;
++    const nextIsQuiet = f + 1 < frameCount && rms[f + 1] < quiet;
++    if (runLength >= PAUSE_FRAMES && f + 1 >= minFrame && !nextIsQuiet) {
++      return Math.max(minFrame, runStart + Math.floor(runLength / 2)) * FRAME_BYTES;
++    }
++  }
++
++  if (length < maxBytes) return null;
++
++  // No pause before the limit: the quietest window in its last stretch.
++  const searchFrom = Math.max(
++    0,
++    frameCount - Math.floor(msToBytes(FALLBACK_SEARCH_MS) / FRAME_BYTES)
++  );
++  let bestEnd = frameCount;
++  let bestEnergy = Number.POSITIVE_INFINITY;
++  for (let end = searchFrom + PAUSE_FRAMES; end <= frameCount; end++) {
++    let energy = 0;
++    for (let f = end - PAUSE_FRAMES; f < end; f++) energy += rms[f];
++    if (energy < bestEnergy) {
++      bestEnergy = energy;
++      bestEnd = end;
++    }
++  }
++  return (bestEnd - Math.floor(PAUSE_FRAMES / 2)) * FRAME_BYTES;
++}
++
++// Rows for one decoded chunk. whisper.cpp's segments (seconds from the chunk
++// start) each start at their own capture time; a result without them, as from
++// sherpa models or an older LAN server, stays one row at the chunk start.
++function toLocalMeetingSegments(result, chunkStartedAt, chunkDurationMs) {
++  const text = typeof result?.text === "string" ? result.text.trim() : "";
++  const segments = Array.isArray(result?.segments)
++    ? result.segments.filter((segment) => segment?.text?.trim())
++    : [];
++  if (segments.length === 0) {
++    // The chunk start is where its audio begins, not where speech begins, so
++    // diarization keeps the window up to the next row for it.
++    return text ? [{ text, timestamp: chunkStartedAt, timestampIsSpeechStart: false }] : [];
++  }
++  return segments.map((segment) => {
++    const offsetMs = Number.isFinite(segment.start) ? segment.start * 1000 : 0;
++    const clamped = Math.min(Math.max(0, offsetMs), Math.max(0, chunkDurationMs));
++    return {
++      text: segment.text.trim(),
++      timestamp: Math.round(chunkStartedAt + clamped),
++      timestampIsSpeechStart: true,
++    };
++  });
++}
++
++module.exports = {
++  LOCAL_CHUNK_LIMITS,
++  LOCAL_CHUNK_MAX_MS,
++  bytesToMs,
++  findLocalChunkCut,
++  toLocalMeetingSegments,
++};
+diff --git a/src/helpers/whisper.js b/src/helpers/whisper.js
+index 568974df2c..ee19a27956 100644
+--- a/src/helpers/whisper.js
++++ b/src/helpers/whisper.js
+@@ -566,6 +566,7 @@ class WhisperManager {
+       vadConfig,
+       signal: options.signal,
+       skipDecoderThresholds: options.skipDecoderThresholds === true,
++      segments: options.segments === true,
+     });
+   }
+ 
+@@ -656,6 +657,7 @@ class WhisperManager {
+       initialPrompt,
+       signal: options.signal,
+       skipDecoderThresholds: options.skipDecoderThresholds,
++      segments: options.segments,
+     });
+     const elapsed = Date.now() - startTime;
+ 
+@@ -755,6 +757,18 @@ class WhisperManager {
+       if (!text || this.isBlankAudioMarker(text)) {
+         return { success: false, message: "No audio detected" };
+       }
++      // A segments request (srt from whisper-server) adds per-segment times in
++      // seconds from the audio start.
++      if (Array.isArray(result.segments)) {
++        const segments = result.segments
++          .map((segment) => ({
++            start: Number(segment?.start),
++            end: Number(segment?.end),
++            text: this.normalizeWhitespace(String(segment?.text ?? "")),
++          }))
++          .filter((segment) => segment.text && !this.isBlankAudioMarker(segment.text));
++        return { success: true, text, segments };
++      }
+       return { success: true, text };
+     }
+ 
+diff --git a/src/helpers/whisperServer.js b/src/helpers/whisperServer.js
+index e06f0b06f1..8d590f4dba 100644
+--- a/src/helpers/whisperServer.js
++++ b/src/helpers/whisperServer.js
+@@ -295,6 +295,33 @@ function shouldRetryAfterServerReplaced({
+   return !!isConnectionError && !isRemote && !stopRequested && !!ready && !!sameModel;
+ }
+ 
++const SRT_TIME = /(\d+):(\d{2}):(\d{2})[,.](\d{3})/;
++const srtSeconds = (value) => {
++  const [, h, m, s, ms] = SRT_TIME.exec(value);
++  return Number(h) * 3600 + Number(m) * 60 + Number(s) + Number(ms) / 1000;
++};
++
++// Turns whisper-server's srt output into the json shape with per-segment times
++// (seconds from the audio start). Silence comes back as an empty body.
++function parseSrtResponse(data) {
++  const segments = [];
++  for (const block of String(data)
++    .replace(/\r/g, "")
++    .split(/\n\s*\n/)) {
++    const lines = block.split("\n").filter((line) => line.trim());
++    const timing = lines.findIndex((line) => line.includes("-->"));
++    if (timing < 0) continue;
++    const [start, end] = lines[timing].split("-->");
++    if (!SRT_TIME.test(start) || !SRT_TIME.test(end)) continue;
++    segments.push({
++      start: srtSeconds(start),
++      end: srtSeconds(end),
++      text: lines.slice(timing + 1).join(" "),
++    });
++  }
++  return { text: segments.map((segment) => segment.text).join(""), segments };
++}
++
+ class WhisperServerManager extends EventEmitter {
+   constructor() {
+     super();
+@@ -950,7 +977,7 @@ class WhisperServerManager extends EventEmitter {
+     });
+ 
+     // signal is optional; only cancellable uploads pass one.
+-    const { language, initialPrompt, signal, skipDecoderThresholds } = options;
++    const { language, initialPrompt, signal, skipDecoderThresholds, segments } = options;
+     if (signal?.aborted) throw createAbortError("whisper-server transcription cancelled");
+ 
+     // whisper.cpp wants 16 kHz mono PCM16; a renderer PCM tap delivers exactly that.
+@@ -1009,7 +1036,11 @@ class WhisperServerManager extends EventEmitter {
+     parts.push(
+       `--${boundary}\r\n` +
+         `Content-Disposition: form-data; name="response_format"\r\n\r\n` +
+-        `json\r\n`
++        // srt carries per-segment times for callers that place segments. Not
++        // verbose_json: a fresh server whose first auto-language request holds no
++        // speech crashes building its language field (SIGSEGV on CUDA, HTTP 500
++        // on CPU), and a crash costs the session its GPU backend.
++        `${segments ? "srt" : "json"}\r\n`
+     );
+     parts.push(`--${boundary}--\r\n`);
+ 
+@@ -1026,7 +1057,7 @@ class WhisperServerManager extends EventEmitter {
+     };
+ 
+     try {
+-      return await this._postInference(body, boundary, signal);
++      return await this._postInference(body, boundary, signal, segments ? parseSrtResponse : null);
+     } catch (err) {
+       // A cancel is not a server failure: rethrow before the retry/CPU-fallback
+       // logic so it never triggers a server restart.
+@@ -1043,7 +1074,7 @@ class WhisperServerManager extends EventEmitter {
+     }
+   }
+ 
+-  _postInference(body, boundary, signal) {
++  _postInference(body, boundary, signal, parseResponse = null) {
+     if (!this.isRemote) signal = localModelOperationSignal(this, signal);
+     // Multipart boilerplate adds under a kilobyte, so body length tracks audio length.
+     const timeoutMs = computeTranscriptionTimeoutMs(body.length / PCM16_MONO_16K_BYTES_PER_SECOND);
+@@ -1088,7 +1119,7 @@ class WhisperServerManager extends EventEmitter {
+             }
+ 
+             try {
+-              resolve(JSON.parse(data));
++              resolve(parseResponse ? parseResponse(data) : JSON.parse(data));
+             } catch (e) {
+               reject(new Error(`Failed to parse whisper-server response: ${e.message}`));
+             }
+@@ -1331,6 +1362,7 @@ class WhisperServerManager extends EventEmitter {
+ }
+ 
+ module.exports = WhisperServerManager;
++module.exports.parseSrtResponse = parseSrtResponse;
+ module.exports.buildWhisperServerArgs = buildWhisperServerArgs;
+ module.exports.INFERENCE_DECODER_FIELDS = INFERENCE_DECODER_FIELDS;
+ module.exports.parseVulkanDevices = parseVulkanDevices;

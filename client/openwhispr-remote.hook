@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = openwhispr*
+
+[Action]
+Description = Re-wrapping OpenWhispr whisper-server for remote transcription...
+When = PostTransaction
+Exec = /path/to/openwhispr-remote/client/install.sh

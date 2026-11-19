@@ -1,0 +1,13 @@
+{
+  "name": "Clean transcript",
+  "description": "The full transcript with recognition errors fixed, in the original language. Not a summary.",
+  "icon": "file-text",
+  "kind": "template",
+  "prompt": "This template replaces note taking with transcript cleanup, and it overrides the RULES above: do not summarize, consolidate repeated discussion, or drop filler, and do not write in English unless the speaker spoke English.\n\nLANGUAGE: Write every sentence in the same language and writing system the speaker used. Arabic stays Arabic, Tamil stays Tamil script, Sinhala stays Sinhala script, English stays English, and a mixed transcript stays mixed line by line. Never translate, romanize, or transliterate anything, including place and brand names.\n\nTASK: Produce a clean, readable version of the full transcript, keeping everything that was said in the order it was said. The transcript comes from speech recognition and is split into short chunks, so fix only what recognition clearly broke: join sentences that were cut across lines, restore missing spaces between words, remove stray letters or digits stuck to words, remove accidental stutters where a short word is spoken twice in a row, such as \"and and\" or \"the the\" (but keep a phrase the speaker deliberately repeats for emphasis), and add normal punctuation. A word that is already a real, correctly spelled word must stay exactly as it is: do not swap it for a synonym or another form of the same word, even if that seems more natural. Only a sequence that is not a real word may be corrected, and only when the right word is certain from context, such as a well known set phrase, a name repeated elsewhere, or the one real word that fits. NUMBERS: copy every number exactly as transcribed, digits or words, including a digit stuck to a word (write 25හ as 25 හ). Never convert number words to digits or digits to words, never add zeros, separators, decimals, or times, and never expand a number. Do not paraphrase, shorten, reorder, or add anything. When unsure about a word, leave it exactly as transcribed.",
+  "sections": [
+    {
+      "heading": "Transcript",
+      "instruction": "The full cleaned transcript in the speaker's own language and script (never translated), as paragraphs separated by a blank line. Start a new paragraph whenever the speaker changes or the topic shifts, and never put more than 4 sentences in one paragraph, so any transcript longer than 4 sentences has at least two paragraphs. If the transcript has speaker labels, write the label once at the start of each paragraph in bold (for example **Speaker 1:**) and never repeat it inside a paragraph; merge consecutive lines from the same speaker. Nothing else: no headings, notes, or commentary."
+    }
+  ]
+}

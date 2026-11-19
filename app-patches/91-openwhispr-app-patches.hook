@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = openwhispr*
+
+[Action]
+Description = Re-apply OpenWhispr source patches (pause-based meeting chunks)
+When = PostTransaction
+Exec = /path/to/openwhispr-remote/app-patches/apply.sh

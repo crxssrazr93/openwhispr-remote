@@ -1,0 +1,48 @@
+# speech-swap: speech to text and text models for OpenWhispr, served by llama-swap.
+# Replace /home/USER with your home directory. Groups keep the router and both ASR
+# models resident together; the LLM swaps independently.
+healthCheckTimeout: 120
+logLevel: info
+
+macros:
+  crisp: /home/USER/speech-serve/crispasr-bin/crispasr-linux-x86_64-cuda13/crispasr --server --host 127.0.0.1 --port ${PORT}
+  asr: /home/USER/speech-serve/models/asr
+  # llama.cpp prebuilt CUDA build plus its bundled cudart libraries
+  llm: /usr/bin/env LD_LIBRARY_PATH=/home/USER/speech-serve/llama-cpp/llama-b12503:/home/USER/speech-serve/llama-cpp/cudart-llama-b12503-bin-ubuntu-cuda-12.8-x64 /home/USER/speech-serve/llama-cpp/llama-b12503/llama-server --host 127.0.0.1 --port ${PORT} -ngl 99 -c 16384 -fa on --jinja --reasoning off
+
+# ttl: idle seconds before unloading. A cold reload costs about 9 to 12 s on an RTX 3060.
+models:
+  # ---------- Language router: English -> cohere, everything else -> omniasr ----------
+  "auto":
+    cmd: /home/USER/speech-serve/router/run.sh --port ${PORT}
+    ttl: 300
+
+  # ---------- ASR (OpenAI /v1/audio/transcriptions, whisper.cpp /inference) ----------
+  "cohere":
+    cmd: /home/USER/speech-serve/gpu-guard.sh 2800 -- ${crisp} -m ${asr}/cohere-transcribe-q8_0.gguf
+    ttl: 300
+  # omniasr: every non English language. pcs = multilingual punctuation and case; CrispASR's
+  # default punctuation model (FireRedPunc, Chinese) strips spaces in Indic scripts.
+  "omniasr":
+    cmd: /home/USER/speech-serve/gpu-guard.sh 2800 -- ${crisp} -m ${asr}/omniasr-ctc-3b-v2-q4_k.gguf --punc-model pcs
+    ttl: 300
+
+
+  # ---------- One LLM for every text job (OpenAI /v1/chat/completions) ----------
+  # Gemma 4 E4B QAT handles cleanup, agent, chat, translation and note formatting.
+  # Aliases let older app settings keep working.
+  "gemma4-e4b":
+    aliases: ["cleanup-qwen35-4b", "translate-gemma4-e4b", "notes-gemma4-e4b"]
+    cmd: /home/USER/speech-serve/gpu-guard.sh 3500 -- ${llm} -m /home/USER/speech-serve/models/llm/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf
+    ttl: 300
+
+groups:
+  # auto + its two targets stay resident together (router calls them per chunk)
+  "speech":
+    swap: false
+    exclusive: false
+    members: ["auto", "cohere", "omniasr"]
+  "llm":
+    swap: true
+    exclusive: false
+    members: ["gemma4-e4b"]

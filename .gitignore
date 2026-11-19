@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+node_modules/
+templates/testdata/*
+!templates/testdata/en.txt
