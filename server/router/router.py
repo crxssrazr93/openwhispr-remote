@@ -30,6 +30,12 @@ LID_MODEL = os.environ.get("LID_MODEL", "tiny")
 # returned nothing or English-letter gibberish on 5 s meeting chunks).
 ROUTE = os.environ.get("ROUTE", "script")
 LATIN_MIN = float(os.environ.get("LATIN_MIN", "0.6"))
+# Garbled English (omniasr mishearing English that follows other speech) reads as an unsure
+# guess at some other language ("Ini osomantestalsinaselo ne nide SAR." -> id 0.25), while real
+# French, Indonesian or Tagalog score 0.79 and up. Below UNSURE_MAX, ask EN_MODEL too and take its
+# text when that reads as English at EN_ACCEPT or better with at least 3 words.
+UNSURE_MAX = float(os.environ.get("UNSURE_MAX", "0.6"))
+EN_ACCEPT = float(os.environ.get("EN_ACCEPT", "0.8"))
 PORT = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 8099
 
 import unicodedata
@@ -226,16 +232,29 @@ def sentence_segments(j):
     return out
 
 
-def probe(fields, file):
-    """Transcribe with OTHER_MODEL as JSON; returns (text, raw_json_bytes)."""
+def probe(fields, file, model=OTHER_MODEL):
+    """Transcribe with `model` (OTHER_MODEL by default) as JSON; returns (text, raw_json_bytes)."""
     f = [(k, v) for k, v in fields if k not in ("model", "language", "response_format")]
     f.append(("response_format", "json"))
     ct, body = build_multipart(f, file)
-    req = urllib.request.Request(f"{SWAP}/upstream/{OTHER_MODEL}/inference", data=body, method="POST",
+    req = urllib.request.Request(f"{SWAP}/upstream/{model}/inference", data=body, method="POST",
                                  headers={"Content-Type": ct})
     with urllib.request.urlopen(req, timeout=600) as r:
         raw = r.read()
     return (json.loads(raw).get("text") or "").strip(), raw
+
+
+def second_opinion_is_english(fields, file, tl, tp):
+    """True when EN_MODEL's transcript of an unsure non-English chunk reads as English."""
+    try:
+        etext, _ = probe(fields, file, EN_MODEL)
+    except Exception as e:
+        log(f"second opinion {EN_MODEL} failed: {e}")
+        return False
+    el, ep = text_lang(etext) if etext else ("", 0.0)
+    ok = el == "en" and ep >= EN_ACCEPT and len(etext.split()) >= 3
+    log(f"unsure {tl}:{tp:.2f}, {EN_MODEL} says {el}:{ep:.2f} -> {'take ' + EN_MODEL if ok else 'keep ' + OTHER_MODEL}")
+    return ok
 
 
 def log(msg):
@@ -324,6 +343,8 @@ class H(BaseHTTPRequestHandler):
                 tl, tp = text_lang(text)
                 if tl != "en":
                     lang = tl
+                    if tp < UNSURE_MAX and second_opinion_is_english(fields, file, tl, tp):
+                        lang = "en"
             target = EN_MODEL if lang == "en" else OTHER_MODEL
             want = dict(fields).get("response_format", "json")
             if target == OTHER_MODEL and raw is not None and want == "srt":
