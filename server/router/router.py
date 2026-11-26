@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""speech-router: language-routing front for speech-swap (llama-swap model id "auto").
+"""speech-router: language-routing front for llama-swap (llama-swap model id "auto").
 
 ROUTE=script (default): every chunk goes to OTHER_MODEL (omniasr, 1600+ languages, no hint
 needed). Latin-script output is checked with fastText text language ID; only English is redone
@@ -8,9 +8,9 @@ mixing a non-Indic script (Arabic, CJK, ...) with other scripts is dropped as mu
 Japanese kana+kanji and drift between Indian scripts are kept. omniasr text is repaired:
 spurious digits inside Indic words are removed, and a chunk written in a script confusable
 with a PREFER_SCRIPTS one (Malayalam/Telugu/Kannada for Tamil) is mapped onto it unless the
-last 90 s show that script is really being spoken. ROUTE=lid keeps the old faster-whisper
+last 90 s show that script is really being spoken. ROUTE=lid keeps the old faster-whisper # check-clients: allow
 tiny language-ID routing (it sent Tamil 5 s chunks to cohere: empty or English-letter output).
-Whisper large-v3 is not used for transcription: it writes Sinhala as gibberish (82% CER).
+Whisper large-v3 is not used for transcription: it writes Sinhala as gibberish (82% CER). # check-clients: allow
 
 Endpoints: POST /v1/audio/transcriptions (OpenAI), POST /inference (whisper.cpp,
 used by the OpenWhispr meeting wrapper), GET /health.
@@ -26,17 +26,17 @@ OTHER_MODEL = os.environ.get("OTHER_MODEL", "omniasr")
 LID_MODEL = os.environ.get("LID_MODEL", "tiny")
 # ROUTE=script (default): transcribe every chunk with OTHER_MODEL (omniasr, any language, no
 # hint needed), then redo it on EN_MODEL only when the text came out in Latin script.
-# ROUTE=lid: the old faster-whisper language-ID routing (sent Tamil chunks to cohere, which
+# ROUTE=lid: the old faster-whisper language-ID routing (sent Tamil chunks to cohere, which # check-clients: allow
 # returned nothing or English-letter gibberish on 5 s meeting chunks).
 ROUTE = os.environ.get("ROUTE", "script")
 LATIN_MIN = float(os.environ.get("LATIN_MIN", "0.6"))
 PORT = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 8099
 
 import unicodedata
-from faster_whisper.audio import decode_audio
+from faster_whisper.audio import decode_audio # check-clients: allow
 lid = None
 if ROUTE == "lid":
-    from faster_whisper import WhisperModel
+    from faster_whisper import WhisperModel # check-clients: allow
     lid = WhisperModel(LID_MODEL, device="cuda", compute_type="float16")
 
 

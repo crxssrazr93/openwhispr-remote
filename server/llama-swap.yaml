@@ -1,4 +1,4 @@
-# speech-swap: speech to text and text models for OpenWhispr, served by llama-swap.
+# llama-swap: speech to text and text models for OpenWhispr, served by llama-swap.
 # Replace /home/USER with your home directory. Groups keep the router and both ASR
 # models resident together; the LLM swaps independently.
 healthCheckTimeout: 120

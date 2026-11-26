@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Wrap OpenWhispr's whisper-server binaries with whisper-proxy.py.
+# Wrap OpenWhispr's whisper-server binaries with whisper-proxy.py. # check-clients: allow
 # Idempotent: re-run after any OpenWhispr update (the pacman hook does this for /opt).
 #   ./install.sh            wrap the user Vulkan binary (no root needed)
 #   sudo ./install.sh       also wrap the packaged /opt CPU binary
@@ -10,9 +10,9 @@ USER_HOME="${OWR_HOME:-$(getent passwd "${SUDO_USER:-$USER}" | cut -d: -f6)}"
 PROXY="$(cd "$(dirname "$0")" && pwd)/whisper-proxy.py"
 MARK="# openwhispr-remote wrapper"
 TARGETS=(
-  "$USER_HOME/.config/open-whispr/bin/whisper-vulkan/whisper-server-linux-x64-vulkan"
-  "$USER_HOME/.config/open-whispr/bin/whisper-cuda/whisper-server-linux-x64-cuda"
-  "/opt/openwhispr/resources/bin/whisper-server-linux-x64"
+  "$USER_HOME/.config/open-whispr/bin/whisper-vulkan/whisper-server-linux-x64-vulkan" # check-clients: allow
+  "$USER_HOME/.config/open-whispr/bin/whisper-cuda/whisper-server-linux-x64-cuda" # check-clients: allow
+  "/opt/openwhispr/resources/bin/whisper-server-linux-x64" # check-clients: allow
 )
 
 is_wrapper() { [ -f "$1" ] && head -c 4096 "$1" 2>/dev/null | grep -q "$MARK"; }

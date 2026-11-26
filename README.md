@@ -3,7 +3,7 @@
 Run every [OpenWhispr](https://github.com/OpenWhispr/openwhispr) feature on a GPU box on your network instead of the laptop: dictation, cleanup, the voice assistant, chat, file transcription, and Note Recording (meetings). It handles meetings that mix languages (tested with English, Tamil, Sinhala and Arabic) without telling it the language.
 
 ```
-laptop (OpenWhispr)                         GPU box, port 8090 (llama-swap "speech-swap")
+laptop (OpenWhispr)                         GPU box, port 8090 (llama-swap "llama-swap")
   dictation, uploads  ── OpenAI API ──────▶  auto ── router: OmniASR on every chunk,
   Note Recording      ── wrapper ─────────▶         English redone on Cohere
   cleanup, agent,     ── OpenAI API ──────▶  cohere      (CrispASR, English)
@@ -39,10 +39,10 @@ The router also answers `response_format=srt`, which the patched app uses for pe
 
 ## Server setup
 
-1. Put CrispASR in `~/speech-serve/crispasr-bin/` and llama.cpp in `~/speech-serve/llama-cpp/`, then edit the paths at the top of `server/speech-swap.yaml` (replace `/home/USER`).
-2. Copy `server/router/`, `server/gpu-guard.sh` and `server/speech-swap.yaml` to `~/speech-serve/`.
+1. Put CrispASR in `~/speech-serve/crispasr-bin/` and llama.cpp in `~/speech-serve/llama-cpp/`, then edit the paths at the top of `server/llama-swap.yaml` (replace `/home/USER`).
+2. Copy `server/router/`, `server/gpu-guard.sh` and `server/llama-swap.yaml` to `~/speech-serve/`.
 3. Run `server/download-models.sh` (about 10 GB). It also creates the router's Python venv.
-4. Install the unit: `cp server/speech-swap.service ~/.config/systemd/user/ && systemctl --user enable --now speech-swap`.
+4. Install the unit: `cp server/llama-swap.service ~/.config/systemd/user/ && systemctl --user enable --now llama-swap`.
 5. Allow port 8090 from your LAN only, and check: `curl http://<server>:8090/v1/models`.
 
 The OmniASR 3B GGUF used here is published at [crxssrazr93/omniASR-CTC-3B-v2-GGUF](https://huggingface.co/crxssrazr93/omniASR-CTC-3B-v2-GGUF); no other GGUF of that model existed.

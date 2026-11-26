@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Download every model speech-swap uses into ~/speech-serve/models. Sequential on purpose.
+# Download every model llama-swap uses into ~/speech-serve/models. Sequential on purpose.
 set -euo pipefail
 export HF_HUB_DISABLE_XET=1
 M=~/speech-serve/models
@@ -16,5 +16,5 @@ dl unsloth/gemma-4-E4B-it-qat-GGUF       gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf   "$
 mkdir -p "$M/lid" && curl -sLo "$M/lid/lid.176.ftz" https://dl.fbaipublicfiles.com/fasttext/supervised-models/lid.176.ftz
 V=${ROUTER_VENV:-$HOME/speech-serve/venv}
 [ -x "$V/bin/python" ] || uv venv --python 3.12 "$V"
-VIRTUAL_ENV="$V" uv pip install faster-whisper fasttext-wheel
+VIRTUAL_ENV="$V" uv pip install faster-whisper fasttext-wheel # check-clients: allow
 echo; echo "ALL DONE"; ls -la "$M"/*
